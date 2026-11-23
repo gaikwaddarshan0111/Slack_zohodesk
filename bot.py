@@ -1,4 +1,5 @@
 import os
+import re
 import logging
 
 from dotenv import load_dotenv
@@ -14,124 +15,232 @@ from zoho_ticket import create_zoho_ticket
 # 1. Environment Configuration
 # ------------------------------------------
 
-load_dotenv(override=True)
+load_dotenv(override=False)
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
 app = App(token=os.environ["SLACK_BOT_TOKEN"])
 
-# Read conversation history using an authorized Slack user token.
-slack_user_client = WebClient(token=os.environ["SLACK_USER_TOKEN"])
+# Use each token only for conversations it is authorized to access.
+slack_bot_client = WebClient(token=os.environ["SLACK_BOT_TOKEN"])
+slack_user_client = (
+    WebClient(token=os.environ["SLACK_USER_TOKEN"])
+    if os.getenv("SLACK_USER_TOKEN")
+    else None
+)
 
 
 # ------------------------------------------
 # 2. Build Description from Slack Conversation
 # ------------------------------------------
 
-MAX_DESCRIPTION_LENGTH = 3000
-MAX_REPLIES = 5
-MAX_CHAT_MESSAGES = 5
+MAX_DESCRIPTION_LENGTH = 2999
+MAX_REPLIES = 10
+MAX_CHAT_MESSAGES = 10
+
+
+# ------------------------------------------
+# Slack User Mention Resolver
+# ------------------------------------------
+
+slack_user_cache = {}
+
+def resolve_slack_mentions(text):
+    """Replace Slack user mentions with readable display names."""
+
+    if not text:
+        return ""
+
+    def replace_user(match):
+        user_id = match.group(1)
+
+        if user_id in slack_user_cache:
+            return "@" + slack_user_cache[user_id]
+
+        clients = [slack_bot_client]
+
+        if slack_user_client is not None:
+            clients.append(slack_user_client)
+
+        for client in clients:
+            try:
+                result = client.users_info(user=user_id)
+                user = result.get("user") or {}
+                profile = user.get("profile") or {}
+
+                name = (
+                    profile.get("display_name")
+                    or profile.get("real_name")
+                    or user.get("real_name")
+                    or user.get("name")
+                )
+
+                if name:
+                    slack_user_cache[user_id] = name
+                    return "@" + name
+
+            except SlackApiError as error:
+                logger.warning(
+                    "MENTION_RESOLUTION_FAILED user=%s error=%s",
+                    user_id,
+                    error.response.get("error"),
+                )
+
+        return match.group(0)
+
+    return re.sub(
+        r"<@([A-Z0-9]+)(?:\|[^>]+)?>",
+        replace_user,
+        text,
+    )
+
+
 
 
 
 def get_slack_thread_description(body):
-    """Return thread context, or recent top-level messages ending at selection."""
-    channel_id = body["channel"]["id"]
-    selected_message = body["message"]
-    selected_ts = selected_message["ts"]
+    """Build a ticket description from authorized Slack conversation context.
 
-    # Some parent messages have thread_ts equal to their own ts.
-    is_reply = (
-        bool(selected_message.get("thread_ts"))
-        and selected_message["thread_ts"] != selected_ts
+    Try the User OAuth Token first, followed by the Bot OAuth Token.
+    Neither token can read private conversations it is not permitted to see.
+    In that case, use the selected message provided in the shortcut payload.
+    """
+    channel = body.get("channel") or {}
+    selected = body.get("message") or {}
+    channel_id = channel.get("id")
+    selected_ts = selected.get("ts")
+    selected_text = (selected.get("text") or "").strip()
+    parent_ts = selected.get("thread_ts") or selected_ts
+
+    is_thread = (
+        parent_ts != selected_ts
+        or int(selected.get("reply_count") or 0) > 0
     )
-    is_thread_parent = int(selected_message.get("reply_count") or 0) > 0
-    is_thread = is_reply or is_thread_parent
 
-    try:
-        if is_thread:
-            logger.info("MODE: Slack Thread")
-            thread_ts = selected_message.get("thread_ts") or selected_ts
-            messages = []
-            cursor = None
+    def selected_fallback(reason):
+        logger.warning(
+            "SLACK_SELECTED_MESSAGE_FALLBACK reason=%s channel=%s "
+            "selected_text_length=%s",
+            reason, channel_id, len(selected_text),
+        )
+        warning = (
+            "[Full Slack conversation unavailable. Only the selected "
+            "message is included. Review before submitting.]"
+        )
+        content = resolve_slack_mentions(selected_text) or (
+            "[No text in selected Slack message. "
+            "Please enter the issue details manually.]"
+        )
+        return (warning + "\n\n" + content)[:MAX_DESCRIPTION_LENGTH]
 
-            # Read a bounded number of pages to avoid very long waits.
-            for _ in range(10):
-                params = {"channel": channel_id, "ts": thread_ts, "limit": 100}
-                if cursor:
-                    params["cursor"] = cursor
+    if not channel_id or not selected_ts:
+        return selected_fallback("missing_shortcut_context")
 
-                response = slack_user_client.conversations_replies(**params)
-                messages.extend(response.get("messages", []))
-                cursor = response.get("response_metadata", {}).get("next_cursor")
-                if not cursor:
-                    break
-
-            messages.sort(key=lambda message: float(message["ts"]))
-            if not messages:
-                return selected_message.get("text", "")[:MAX_DESCRIPTION_LENGTH]
-
-            parent = next((m for m in messages if m["ts"] == thread_ts), messages[0])
-            replies = [m for m in messages if m["ts"] != parent["ts"]]
-            parts = ["Original Slack Message:", parent.get("text", "").strip()]
-
-            recent_replies = [m.get("text", "").strip() for m in replies[-MAX_REPLIES:]]
-            recent_replies = [text for text in recent_replies if text]
-            if recent_replies:
-                parts.extend(["Latest Thread Replies:", *recent_replies])
-
+    def get_thread(client, ts):
+        """Retrieve parent and replies, up to 100 messages."""
+        messages = []
+        cursor = None
+        while len(messages) < 100:
+            params = {
+                "channel": channel_id,
+                "ts": ts,
+                "limit": min(100, 100 - len(messages)),
+            }
             if cursor:
-                parts.append("[Thread was too long to retrieve completely.]")
+                params["cursor"] = cursor
+            response = client.conversations_replies(**params)
+            page = response.get("messages", [])
+            messages.extend(page)
+            cursor = (
+                response.get("response_metadata") or {}
+            ).get("next_cursor")
+            if not cursor or not page:
+                break
+        return messages, bool(cursor)
 
-        else:
-            logger.info("MODE: Regular Slack Conversation")
-            messages = [selected_message]
-            cursor = None
+    def retrieve_with(client, label):
+        if is_thread:
+            return get_thread(client, parent_ts)
 
-            # Earlier messages only: don't include messages posted after selection.
-            for _ in range(5):
-                if len(messages) >= MAX_CHAT_MESSAGES:
-                    break
+        # Shortcut payloads may omit reply_count for parent messages.
+        # A failure here must NOT stop us from trying channel/DM history.
+        try:
+            thread_messages, truncated = get_thread(client, selected_ts)
+            if len(thread_messages) > 1:
+                return thread_messages, truncated
+        except SlackApiError as error:
+            logger.info(
+                "SLACK_THREAD_PROBE_FAILED token=%s error=%s",
+                label, error.response.get("error"),
+            )
 
-                params = {
-                    "channel": channel_id,
-                    "latest": selected_ts,
-                    "inclusive": False,
-                    "limit": 100,
-                }
-                if cursor:
-                    params["cursor"] = cursor
+        result = client.conversations_history(
+            channel=channel_id,
+            latest=selected_ts,
+            inclusive=True,
+            limit=MAX_CHAT_MESSAGES,
+        )
+        return result.get("messages", []), bool(result.get("has_more"))
 
-                response = slack_user_client.conversations_history(**params)
-                for msg in response.get("messages", []):
-                    # Only top-level human-authored text, no system events.
-                    if msg.get("subtype") or not msg.get("text", "").strip():
-                        continue
-                    if msg.get("thread_ts") and msg["thread_ts"] != msg["ts"]:
-                        continue
-                    if msg["ts"] == selected_ts:
-                        continue
-                    messages.append(msg)
-                    if len(messages) >= MAX_CHAT_MESSAGES:
-                        break
+    def format_description(messages, truncated):
+        unique = {}
+        for msg in messages:
+            ts = msg.get("ts")
+            if ts:
+                unique[str(ts)] = msg
 
-                cursor = response.get("response_metadata", {}).get("next_cursor")
-                if not cursor:
-                    break
+        # Always retain the message on which the employee clicked.
+        if selected_text and str(selected_ts) not in unique:
+            unique[str(selected_ts)] = selected
 
-            messages.sort(key=lambda message: float(message["ts"]))
-            parts = ["Recent Slack Conversation:"]
-            parts.extend(m["text"].strip() for m in messages if m.get("text", "").strip())
+        ordered = sorted(
+            unique.values(),
+            key=lambda item: float(item.get("ts") or 0),
+        )
+        parts = [
+            resolve_slack_mentions(
+                 (msg.get("text") or "").strip()
+            )
+            for msg in ordered
+            if (msg.get("text") or "").strip()
+        ]
+        if not parts:
+            return ""
 
-        description = "\n\n".join(parts)
-        if len(description) > MAX_DESCRIPTION_LENGTH:
-            description = "[Earlier conversation truncated]\n\n" + description[-2900:]
-        logger.info("Description generated (%d characters)", len(description))
-        return description
+        result = "\n\n---\n\n".join(parts)
+        suffix = "\n\n[Conversation truncated; review before submitting.]"
+        if len(result) > MAX_DESCRIPTION_LENGTH or truncated:
+            return result[:MAX_DESCRIPTION_LENGTH - len(suffix)] + suffix
+        return result
 
-    except SlackApiError as error:
-        logger.error("Slack conversation retrieval failed: %s", error.response.get("error"))
-        return selected_message.get("text", "")[:MAX_DESCRIPTION_LENGTH]
+    clients = []
+    if slack_user_client is not None:
+        clients.append(("user", slack_user_client))
+    clients.append(("bot", slack_bot_client))
+
+    for label, client in clients:
+        try:
+            messages, truncated = retrieve_with(client, label)
+            description = format_description(messages, truncated)
+            if description:
+                logger.info(
+                    "SLACK_RETRIEVAL_SUCCESS token=%s channel=%s "
+                    "messages=%s chars=%s",
+                    label, channel_id, len(messages), len(description),
+                )
+                return description
+        except SlackApiError as error:
+            logger.warning(
+                "SLACK_RETRIEVAL_DENIED token=%s channel=%s error=%s",
+                label, channel_id, error.response.get("error"),
+            )
+        except Exception:
+            logger.exception(
+                "SLACK_RETRIEVAL_ERROR token=%s channel=%s",
+                label, channel_id,
+            )
+
+    return selected_fallback("no_authorized_history_access")
 
 
 # ------------------------------------------
@@ -235,15 +344,15 @@ def build_ticket_modal(description=""):
                         "text": "Select ticket priority"
                     },
                     "initial_option": {
-                        "text": {"type": "plain_text", "text": "Medium"},
-                        "value": "Medium"
+                        "text": {"type": "plain_text", "text": "P3"},
+                        "value": "P3"
                     },
                     "options": [
                         {
                             "text": {"type": "plain_text", "text": priority},
                             "value": priority
                         }
-                        for priority in ["High", "Medium", "Low"]
+                        for priority in ["P1", "P2", "P3", "P4"]
                     ]
                 }
             },
@@ -310,6 +419,23 @@ def create_ticket(ack, body, client):
 
     # Acknowledge Slack immediately
     ack()
+
+    selected = body.get("message") or {}
+    channel = body.get("channel") or {}
+
+    logger.warning(
+        "DM_SHORTCUT_DEBUG channel_id=%s channel_name=%s "
+        "message_present=%s message_ts=%s thread_ts=%s "
+         "text_length=%s user_id=%s",
+        channel.get("id"),
+        channel.get("name"),
+        bool(selected),
+        selected.get("ts"),
+        selected.get("thread_ts"),
+        len(selected.get("text") or ""),
+        body.get("user", {}).get("id"),
+    
+    )
 
     try:
 
@@ -454,7 +580,7 @@ def handle_ticket_submission(
 
     try:
 
-        # Send request to Zoho Desk EU
+        # Send request to the Zoho Desk region configured in environment
         result = create_zoho_ticket(
             subject=subject,
             description=description,

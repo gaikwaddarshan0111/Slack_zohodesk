@@ -21,3 +21,5 @@ __pycache__/
 
 # Testing
 .pytest_cache/
+.vercel
+.env*

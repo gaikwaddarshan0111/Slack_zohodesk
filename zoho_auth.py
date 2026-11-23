@@ -5,7 +5,7 @@ from dotenv import load_dotenv, set_key
 
 load_dotenv(override=True)
 
-url = "https://accounts.zoho.eu/oauth/v2/token"
+url = "https://accounts.zoho.in/oauth/v2/token"
 
 payload = {
     "grant_type": "authorization_code",
