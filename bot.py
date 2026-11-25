@@ -1,6 +1,7 @@
-import os
+﻿import os
 import re
 import logging
+import json
 
 from dotenv import load_dotenv
 from slack_bolt import App
@@ -28,6 +29,74 @@ slack_user_client = (
     if os.getenv("SLACK_USER_TOKEN")
     else None
 )
+
+
+# ------------------------------------------
+# External Slack Channel Validation
+# ------------------------------------------
+
+def is_external_channel(channel_id):
+    """Allow ticket creation only in slack connect channels."""
+
+    if not channel_id:
+        logger.warning("CHANNEL_VALIDATION_FAILED missing_channel_id")
+        return False
+
+    clients = []
+
+    if slack_user_client is not None:
+        clients.append(("user", slack_user_client))
+
+    clients.append(("bot", slack_bot_client))
+
+    for token_type, slack_client in clients:
+        try:
+            response = slack_client.conversations_info(
+                channel=channel_id
+            )
+
+            channel = response.get("channel") or {}
+
+
+            is_external = channel.get("is_ext_shared") is True
+
+            is_conversation_channel = (
+                channel.get("is_channel") is True
+                or channel.get("is_group") is True
+            )
+
+            is_dm = (
+                channel.get("is_im") is True
+                or channel.get("is_mpim") is True
+            )
+
+            allowed = (
+                is_external
+                and is_conversation_channel
+                and not is_dm
+            )
+
+
+            logger.info(
+                "CHANNEL_VALIDATION channel=%s token=%s "
+                "external=%s allowed=%s",
+                channel_id,
+                token_type,
+                is_external,
+                allowed
+            )
+
+            return allowed
+
+        except SlackApiError as error:
+            logger.warning(
+                "CHANNEL_VALIDATION_ERROR channel=%s "
+                "token=%s error=%s",
+                channel_id,
+                token_type,
+                error.response.get("error")
+            )
+    return False
 
 
 # ------------------------------------------
@@ -423,6 +492,37 @@ def create_ticket(ack, body, client):
     selected = body.get("message") or {}
     channel = body.get("channel") or {}
 
+    channel_id = channel.get("id")
+
+    # Restrict ticket creation to external channels
+    if not is_external_channel(channel_id):
+
+        logger.warning(
+            "TICKET_CREATION_BLOCKED channel=%s",
+            channel_id
+        )
+
+        try:
+            client.views_open(
+                trigger_id=body["trigger_id"],
+                view=build_status_modal(
+                    title="Access Restricted",
+                    message=(
+                        ":no_entry: *Ticket Creation Restricted*\n\n"
+                        "Zoho Desk tickets can only be created "
+                        "from external Slack Connect channels.\n\n"
+                        "Internal channels and direct messages "
+                        "are not supported."
+                    )
+                )
+            )
+
+        except SlackApiError:
+            logger.exception("Unable to display restriction modal")
+
+        return
+
+
     logger.warning(
         "DM_SHORTCUT_DEBUG channel_id=%s channel_name=%s "
         "message_present=%s message_ts=%s thread_ts=%s "
@@ -434,7 +534,7 @@ def create_ticket(ack, body, client):
         selected.get("thread_ts"),
         len(selected.get("text") or ""),
         body.get("user", {}).get("id"),
-    
+
     )
 
     try:
@@ -473,6 +573,10 @@ def create_ticket(ack, body, client):
         ticket_view = build_ticket_modal(
             description=description
         )
+
+        ticket_view["private_metadata"] = json.dumps({
+            "channel_id": channel_id
+        })
 
         # Replace loading modal with ticket form
         response = client.views_update(
@@ -578,15 +682,79 @@ def handle_ticket_submission(
         "Processing ticket request from Slack."
     )
 
+
+    # Revalidate original Slack channel before ticket creation
+    try:
+        metadata = json.loads(
+            view.get("private_metadata") or "{}"
+        )
+        channel_id = metadata.get("channel_id")
+
+    except (ValueError, TypeError):
+        channel_id = None
+
+    if not is_external_channel(channel_id):
+
+        logger.warning(
+            "TICKET_SUBMISSION_BLOCKED channel=%s",
+            channel_id
+        )
+
+        try:
+            client.views_update(
+                view_id=view["id"],
+                view=build_status_modal(
+                    title="Access Restricted",
+                    message=(
+                        ":no_entry: *Ticket creation blocked.*\n\n"
+                        "Tickets can only be created from "
+                        "external Slack Connect channels."
+                    )
+                )
+            )
+
+        except SlackApiError:
+            logger.exception(
+                "Failed to show submission restriction"
+            )
+
+        return
+
+
     try:
 
-        # Send request to the Zoho Desk region configured in environment
-        result = create_zoho_ticket(
-            subject=subject,
-            description=description,
-            email=email,
-            priority=priority
+
+        # FINAL SECURITY CHECK BEFORE ZOHO API CALL
+        logger.warning(
+            "FINAL_CHANNEL_CHECK channel_id=%s",
+            channel_id
         )
+
+        if not is_external_channel(channel_id):
+            logger.error(
+                "SECURITY_BLOCK: Internal channel attempted "
+                "ticket creation. channel_id=%s",
+                channel_id
+            )
+
+            message = (
+                ":no_entry: *Ticket Creation Blocked*\n\n"
+                "Zoho Desk tickets can only be created "
+                "from external Slack Connect channels."
+            )
+
+        else:
+            logger.info(
+                "EXTERNAL_CHANNEL_VERIFIED channel_id=%s",
+                channel_id
+            )
+
+            result = create_zoho_ticket(
+                subject=subject,
+                description=description,
+                email=email,
+                priority=priority
+            )
 
         if result:
 

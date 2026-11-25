@@ -3,7 +3,7 @@ import os
 import sys
 import time
 import logging
-
+import json
 from dotenv import load_dotenv
 from fastapi import FastAPI, Request
 from slack_bolt import App
@@ -32,6 +32,7 @@ from bot import (
     build_ticket_modal,
     build_status_modal,
     create_zoho_ticket,
+    is_external_channel,
 )
 
 # ------------------------------------------
@@ -84,47 +85,77 @@ def log_slack_interaction(body, logger, next):
 # 6. Slack Message Shortcut
 # ------------------------------------------
 
+
 def handle_shortcut(ack, body, client, logger):
     logger.info("SHORTCUT_HANDLER_STARTED")
 
     ack()
     logger.info("SHORTCUT_ACK_CALLED")
 
+    channel_id = (body.get("channel") or {}).get("id")
+
     try:
+        # Allow only external Slack Connect channels
+        if not is_external_channel(channel_id):
+            logger.warning(
+                "INTERNAL_CHANNEL_BLOCKED channel=%s",
+                channel_id
+            )
+
+            client.views_open(
+                trigger_id=body["trigger_id"],
+                view=build_status_modal(
+                    title="Access Restricted",
+                    message=(
+                        ":no_entry: *Ticket Creation Restricted*\n\n"
+                        "Zoho Desk tickets can only be created "
+                        "from external Slack Connect channels."
+                    )
+                )
+            )
+            return
+
+        logger.info(
+            "EXTERNAL_CHANNEL_ALLOWED channel=%s",
+            channel_id
+        )
+
         logger.info("FETCHING_SLACK_CONVERSATION")
 
         description = get_slack_thread_description(body)
 
         if not description:
             description = (
-                body.get("message", {}).get("text")
+                (body.get("message") or {}).get("text")
                 or "No Slack conversation available."
             )
 
         logger.info(
             "CONVERSATION_FETCHED length=%s",
-            len(description),
+            len(description)
         )
+
+        # Preserve originating channel for submission validation
+        ticket_view = build_ticket_modal(
+            description=description
+        )
+
+        ticket_view["private_metadata"] = json.dumps({
+            "channel_id": channel_id
+        })
 
         result = client.views_open(
             trigger_id=body["trigger_id"],
-            view=build_ticket_modal(
-                description=description
-            ),
+            view=ticket_view
         )
 
         logger.info(
             "TICKET_MODAL_OPEN_SUCCESS: %s",
-            result.get("ok"),
+            result.get("ok")
         )
 
     except Exception:
-        logger.exception("CONVERSATION_FETCH_FAILED")
-
-
-bolt_app.shortcut("create_zoho_ticket")(
-    handle_shortcut
-)
+        logger.exception("SHORTCUT_HANDLER_FAILED")
 
 
 # ------------------------------------------
@@ -135,6 +166,42 @@ def handle_ticket_submission(ack, view, logger):
     started = time.monotonic()
 
     logger.info("TICKET_SUBMISSION_STARTED")
+
+
+    # Revalidate the original Slack channel
+    try:
+        metadata = json.loads(
+            view.get("private_metadata") or "{}"
+        )
+        channel_id = metadata.get("channel_id")
+
+    except (ValueError, TypeError):
+        channel_id = None
+
+    if not is_external_channel(channel_id):
+        logger.warning(
+            "TICKET_SUBMISSION_BLOCKED channel=%s",
+            channel_id
+        )
+
+        ack(
+            response_action="update",
+            view=build_status_modal(
+                title="Access Restricted",
+                message=(
+                    ":no_entry: *Ticket Creation Blocked*\n\n"
+                    "Ticket creation is allowed only "
+                    "from external Slack Connect channels."
+                )
+            )
+        )
+        return
+
+    logger.info(
+        "TICKET_SUBMISSION_CHANNEL_VERIFIED channel=%s",
+        channel_id
+    )
+
 
     message = (
         ":warning: Unable to create ticket. "
