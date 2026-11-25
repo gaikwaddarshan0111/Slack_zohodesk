@@ -158,6 +158,11 @@ def handle_shortcut(ack, body, client, logger):
         logger.exception("SHORTCUT_HANDLER_FAILED")
 
 
+bolt_app.shortcut("create_zoho_ticket")(
+    handle_shortcut
+)
+
+
 # ------------------------------------------
 # 7. Ticket Submission
 # ------------------------------------------
