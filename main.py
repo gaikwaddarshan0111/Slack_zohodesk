@@ -258,10 +258,7 @@ def handle_ticket_submission(ack, view, logger):
         # Extract Priority (P1-P4)
         # ----------------------------------
 
-        priority = (
-            values["priority_block"]["priority"]
-            ["selected_option"]["value"]
-        )
+        priority = "P3"
 
         logger.info(
             "TICKET_DETAILS_CAPTURED "
