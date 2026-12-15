@@ -404,31 +404,63 @@ def get_slack_thread_description(body, *, now=None):
         if not content:
             continue
         content = resolve_slack_mentions(content)
+
+        # Retrieve slack sender name
+        user_id = msg.get("user")
+
+        if user_id:
+            mention = chr(60) + "@" + user_id + chr(62)
+
+            sender_name = resolve_slack_mentions(mention)
+
+            if sender_name == mention:
+                sender_name = f"User ({user_id})"
+            else:
+                sender_name = sender_name.lstrip("@")
+
+        elif msg.get("bot_profile"):
+            sender_name = (
+                msg["bot_profile"].get("name") or "Slack Bot"
+            )
+
+        else:
+            sender_name = msg.get("username") or "Unknown User"
+
+        # Format message with sender name
+        content = f"{sender_name}: {content}"
+
+        # Preserve older thread parent context
         if ts in contexts:
-            parent_date = datetime.fromtimestamp(timestamp(ts), DAILY_IST)
+            parent_date = datetime.fromtimestamp(
+                timestamp(ts), DAILY_IST
+            )
+
             content = (
                 f"[Older thread parent - {parent_date:%d %b %Y %H:%M} IST; "
                 f"context only]\n{content}"
             )
+
         parts.append(content)
 
     if not parts:
         result = f"[No Slack message text found for {start:%d %b %Y} (IST).]"
     else:
-        result = "\n\n---\n\n".join(parts)
+        result = "\n\n".join(parts)
 
     warning = (
         "[Daily conversation may be incomplete due to Slack access or "
         "retrieval limits. Review before submitting.]\n\n"
         if incomplete else ""
     )
+
     result = warning + result
+
     suffix = "\n\n[Conversation truncated; review before submitting.]"
+
     if len(result) > MAX_DESCRIPTION_LENGTH:
         result = result[:MAX_DESCRIPTION_LENGTH - len(suffix)] + suffix
+
     return result
-
-
 # ------------------------------------------
 # 3. Slack Ticket Modal Builder
 # ------------------------------------------
