@@ -23,3 +23,7 @@ __pycache__/
 .pytest_cache/
 .vercel
 .env*
+
+.zoho_new_tokens.json
+attachment_test.txt
+test_daily_conversation.py

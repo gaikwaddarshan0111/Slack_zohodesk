@@ -1,6 +1,8 @@
-import os
+﻿import os
 import re
 import logging
+import json
+from datetime import datetime, timezone, timedelta
 
 from dotenv import load_dotenv
 from slack_bolt import App
@@ -28,6 +30,74 @@ slack_user_client = (
     if os.getenv("SLACK_USER_TOKEN")
     else None
 )
+
+
+# ------------------------------------------
+# External Slack Channel Validation
+# ------------------------------------------
+
+def is_external_channel(channel_id):
+    """Allow ticket creation only in slack connect channels."""
+
+    if not channel_id:
+        logger.warning("CHANNEL_VALIDATION_FAILED missing_channel_id")
+        return False
+
+    clients = []
+
+    if slack_user_client is not None:
+        clients.append(("user", slack_user_client))
+
+    clients.append(("bot", slack_bot_client))
+
+    for token_type, slack_client in clients:
+        try:
+            response = slack_client.conversations_info(
+                channel=channel_id
+            )
+
+            channel = response.get("channel") or {}
+
+
+            is_external = channel.get("is_ext_shared") is True
+
+            is_conversation_channel = (
+                channel.get("is_channel") is True
+                or channel.get("is_group") is True
+            )
+
+            is_dm = (
+                channel.get("is_im") is True
+                or channel.get("is_mpim") is True
+            )
+
+            allowed = (
+                is_external
+                and is_conversation_channel
+                and not is_dm
+            )
+
+
+            logger.info(
+                "CHANNEL_VALIDATION channel=%s token=%s "
+                "external=%s allowed=%s",
+                channel_id,
+                token_type,
+                is_external,
+                allowed
+            )
+
+            return allowed
+
+        except SlackApiError as error:
+            logger.warning(
+                "CHANNEL_VALIDATION_ERROR channel=%s "
+                "token=%s error=%s",
+                channel_id,
+                token_type,
+                error.response.get("error")
+            )
+    return False
 
 
 # ------------------------------------------
@@ -98,149 +168,265 @@ def resolve_slack_mentions(text):
 
 
 
-def get_slack_thread_description(body):
-    """Build a ticket description from authorized Slack conversation context.
+# Bound API work while the Slack modal is being populated.
+DAILY_THREAD_LOOKBACK_DAYS = 7
+DAILY_HISTORY_MAX_PAGES = 10
+DAILY_THREAD_MAX_PAGES = 5
+DAILY_MAX_THREADS = 25
+DAILY_PAGE_SIZE = 100
+DAILY_IST = timezone(timedelta(hours=5, minutes=30))
 
-    Try the User OAuth Token first, followed by the Bot OAuth Token.
-    Neither token can read private conversations it is not permitted to see.
-    In that case, use the selected message provided in the shortcut payload.
+
+def get_slack_thread_description(body, *, now=None):
+    """Collect today's channel messages and active threads, as of modal open.
+
+    Older thread parents are included only as labeled context for a reply
+    posted today. Discover parents from a bounded recent channel history
+    plus the explicitly selected thread (regardless of its age).
     """
-    channel = body.get("channel") or {}
+    now = datetime.now(DAILY_IST) if now is None else now.astimezone(DAILY_IST)
+    start = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    oldest, latest = start.timestamp(), now.timestamp()
+    lookback = (start - timedelta(days=DAILY_THREAD_LOOKBACK_DAYS)).timestamp()
+    channel_id = (body.get("channel") or {}).get("id")
     selected = body.get("message") or {}
-    channel_id = channel.get("id")
     selected_ts = selected.get("ts")
-    selected_text = (selected.get("text") or "").strip()
-    parent_ts = selected.get("thread_ts") or selected_ts
+    selected_parent = selected.get("thread_ts") or selected_ts
+    messages = {}
+    contexts = {}
+    candidates = {}
+    incomplete = False
 
-    is_thread = (
-        parent_ts != selected_ts
-        or int(selected.get("reply_count") or 0) > 0
-    )
-
-    def selected_fallback(reason):
-        logger.warning(
-            "SLACK_SELECTED_MESSAGE_FALLBACK reason=%s channel=%s "
-            "selected_text_length=%s",
-            reason, channel_id, len(selected_text),
-        )
-        warning = (
-            "[Full Slack conversation unavailable. Only the selected "
-            "message is included. Review before submitting.]"
-        )
-        content = resolve_slack_mentions(selected_text) or (
-            "[No text in selected Slack message. "
-            "Please enter the issue details manually.]"
-        )
-        return (warning + "\n\n" + content)[:MAX_DESCRIPTION_LENGTH]
-
-    if not channel_id or not selected_ts:
-        return selected_fallback("missing_shortcut_context")
-
-    def get_thread(client, ts):
-        """Retrieve parent and replies, up to 100 messages."""
-        messages = []
-        cursor = None
-        while len(messages) < 100:
-            params = {
-                "channel": channel_id,
-                "ts": ts,
-                "limit": min(100, 100 - len(messages)),
-            }
-            if cursor:
-                params["cursor"] = cursor
-            response = client.conversations_replies(**params)
-            page = response.get("messages", [])
-            messages.extend(page)
-            cursor = (
-                response.get("response_metadata") or {}
-            ).get("next_cursor")
-            if not cursor or not page:
-                break
-        return messages, bool(cursor)
-
-    def retrieve_with(client, label):
-        if is_thread:
-            return get_thread(client, parent_ts)
-
-        # Shortcut payloads may omit reply_count for parent messages.
-        # A failure here must NOT stop us from trying channel/DM history.
+    def timestamp(value):
         try:
-            thread_messages, truncated = get_thread(client, selected_ts)
-            if len(thread_messages) > 1:
-                return thread_messages, truncated
-        except SlackApiError as error:
-            logger.info(
-                "SLACK_THREAD_PROBE_FAILED token=%s error=%s",
-                label, error.response.get("error"),
-            )
+            return float(value)
+        except (TypeError, ValueError):
+            return -1
 
-        result = client.conversations_history(
-            channel=channel_id,
-            latest=selected_ts,
-            inclusive=True,
-            limit=MAX_CHAT_MESSAGES,
-        )
-        return result.get("messages", []), bool(result.get("has_more"))
+    def is_today(message):
+        return oldest <= timestamp(message.get("ts")) <= latest
 
-    def format_description(messages, truncated):
-        unique = {}
-        for msg in messages:
-            ts = msg.get("ts")
-            if ts:
-                unique[str(ts)] = msg
+    def add_today(message):
+        if is_today(message):
+            messages[str(message["ts"])] = message
 
-        # Always retain the message on which the employee clicked.
-        if selected_text and str(selected_ts) not in unique:
-            unique[str(selected_ts)] = selected
-
-        ordered = sorted(
-            unique.values(),
-            key=lambda item: float(item.get("ts") or 0),
-        )
-        parts = [
-            resolve_slack_mentions(
-                 (msg.get("text") or "").strip()
-            )
-            for msg in ordered
-            if (msg.get("text") or "").strip()
-        ]
-        if not parts:
-            return ""
-
-        result = "\n\n---\n\n".join(parts)
-        suffix = "\n\n[Conversation truncated; review before submitting.]"
-        if len(result) > MAX_DESCRIPTION_LENGTH or truncated:
-            return result[:MAX_DESCRIPTION_LENGTH - len(suffix)] + suffix
-        return result
+    def consider_parent(message):
+        ts = message.get("ts")
+        if not ts or (message.get("thread_ts") or ts) != ts:
+            return
+        try:
+            count = int(message.get("reply_count") or 0)
+        except (TypeError, ValueError):
+            count = 0
+        if not count:
+            return
+        last_reply = timestamp(message.get("latest_reply"))
+        # Parents today have only today's replies; older parents must have
+        # recent activity (if Slack omits latest_reply, inspect the thread).
+        if is_today(message) or last_reply >= oldest or last_reply == -1:
+            candidates[str(ts)] = message
 
     clients = []
     if slack_user_client is not None:
         clients.append(("user", slack_user_client))
     clients.append(("bot", slack_bot_client))
 
-    for label, client in clients:
-        try:
-            messages, truncated = retrieve_with(client, label)
-            description = format_description(messages, truncated)
-            if description:
-                logger.info(
-                    "SLACK_RETRIEVAL_SUCCESS token=%s channel=%s "
-                    "messages=%s chars=%s",
-                    label, channel_id, len(messages), len(description),
-                )
-                return description
-        except SlackApiError as error:
-            logger.warning(
-                "SLACK_RETRIEVAL_DENIED token=%s channel=%s error=%s",
-                label, channel_id, error.response.get("error"),
-            )
-        except Exception:
-            logger.exception(
-                "SLACK_RETRIEVAL_ERROR token=%s channel=%s",
-                label, channel_id,
-            )
+    def paged(method, params, max_pages):
+        """Read cursor pages; retry with the other authorized client if needed."""
+        best = []
+        for label, client in clients:
+            collected = []
+            cursor = None
+            seen = set()
+            window = dict(params)
+            try:
+                for _ in range(max_pages):
+                    args = dict(window, limit=DAILY_PAGE_SIZE)
+                    if cursor:
+                        args["cursor"] = cursor
+                    response = getattr(client, method)(**args)
+                    page = response.get("messages") or []
+                    collected.extend(page)
+                    cursor = (response.get("response_metadata") or {}).get(
+                        "next_cursor", ""
+                    )
+                    if not cursor and not response.get("has_more"):
+                        return collected, False
+                    if cursor:
+                        if cursor in seen:
+                            break
+                        seen.add(cursor)
+                        continue
 
-    return selected_fallback("no_authorized_history_access")
+                    # Slack may signal more results using only has_more.
+                    # Advance the time boundary by one microsecond to avoid
+                    # returning the same boundary message on an inclusive call.
+                    if not page:
+                        break
+                    valid_ts = [
+                        timestamp(m.get("ts")) for m in page
+                        if timestamp(m.get("ts")) >= 0
+                    ]
+                    if not valid_ts:
+                        break
+                    if method == "conversations_history":
+                        boundary = min(valid_ts) - 0.000001
+                        if boundary >= float(window["latest"]):
+                            break
+                        window["latest"] = f"{boundary:.6f}"
+                    else:
+                        boundary = max(valid_ts) + 0.000001
+                        if boundary <= float(window["oldest"]):
+                            break
+                        window["oldest"] = f"{boundary:.6f}"
+                    if float(window["oldest"]) > float(window["latest"]):
+                        break
+                if len(collected) > len(best):
+                    best = collected
+                # An incomplete page limit is unlikely to be fixed by
+                # switching tokens; surface an explicit warning instead.
+                return best, True
+            except Exception as error:
+                logger.warning(
+                    "SLACK_DAILY_FETCH_FAILED method=%s token=%s channel=%s error_type=%s",
+                    method, label, channel_id, type(error).__name__,
+                )
+                if len(collected) > len(best):
+                    best = collected
+        return best, True
+
+    # A message from the shortcut is useful even if API access fails,
+    # but never insert a prior-day selected message as today's content.
+    add_today(selected)
+    if channel_id:
+        # Prioritize current-day retrieval before looking for older parents.
+        today, partial = paged(
+            "conversations_history",
+            dict(channel=channel_id, oldest=f"{oldest:.6f}",
+                 latest=f"{latest:.6f}", inclusive=True),
+            DAILY_HISTORY_MAX_PAGES,
+        )
+        incomplete |= partial
+        for message in today:
+            add_today(message)
+            consider_parent(message)
+
+        # Threads started before today do not appear in today's history
+        # unless a reply is broadcast. Inspect recently created parents.
+        recent, partial = paged(
+            "conversations_history",
+            dict(channel=channel_id, oldest=f"{lookback:.6f}",
+                 latest=f"{oldest - 0.000001:.6f}", inclusive=True),
+            DAILY_HISTORY_MAX_PAGES,
+        )
+        incomplete |= partial
+        for message in recent:
+            consider_parent(message)
+
+        # A broadcast reply in today's history identifies its parent.
+        for message in list(messages.values()):
+            ts = message.get("thread_ts")
+            if ts and ts != message.get("ts"):
+                candidates.setdefault(str(ts), {})
+
+        # The selected shortcut may be on a thread whose parent is much
+        # older than the history lookback. Probe it explicitly.
+        if selected_parent:
+            candidates.setdefault(str(selected_parent), {})
+
+        ordered_parents = sorted(
+            candidates,
+            key=lambda ts: (
+                ts == str(selected_parent),
+                timestamp(ts) >= oldest,
+                timestamp(candidates[ts].get("latest_reply")),
+                timestamp(ts),
+            ),
+            reverse=True,
+        )
+        if len(ordered_parents) > DAILY_MAX_THREADS:
+            incomplete = True
+
+        for parent_ts in ordered_parents[:DAILY_MAX_THREADS]:
+            if timestamp(parent_ts) > latest:
+                continue
+            parent = candidates[parent_ts]
+            thread, partial = paged(
+                "conversations_replies",
+                dict(channel=channel_id, ts=parent_ts,
+                     oldest=f"{oldest:.6f}", latest=f"{latest:.6f}",
+                     inclusive=True),
+                DAILY_THREAD_MAX_PAGES,
+            )
+            incomplete |= partial
+            for message in thread:
+                if str(message.get("ts")) == parent_ts:
+                    parent = message
+                add_today(message)
+
+            # Slack can omit a parent outside the requested time window.
+            # Retrieve just that parent for context if today's reply exists.
+            active = any(
+                str(msg.get("thread_ts")) == parent_ts
+                and str(msg.get("ts")) != parent_ts
+                for msg in messages.values()
+            )
+            if active and timestamp(parent_ts) < oldest:
+                if not parent.get("text"):
+                    if str(selected_ts) == parent_ts:
+                        parent = selected
+                    else:
+                        root, root_partial = paged(
+                            "conversations_history",
+                            dict(channel=channel_id, oldest=parent_ts,
+                                 latest=parent_ts, inclusive=True),
+                            1,
+                        )
+                        incomplete |= root_partial
+                        parent = next(
+                            (m for m in root if str(m.get("ts")) == parent_ts),
+                            {},
+                        )
+                if parent.get("text"):
+                    contexts[parent_ts] = parent
+                else:
+                    incomplete = True
+    else:
+        incomplete = True
+
+    # Chronological order, with older parents clearly distinguished from
+    # current-day messages. Timestamp keys also deduplicate broadcast replies.
+    parts = []
+    for ts, msg in sorted(
+        {**contexts, **messages}.items(), key=lambda item: timestamp(item[0])
+    ):
+        content = (msg.get("text") or "").strip()
+        if not content:
+            continue
+        content = resolve_slack_mentions(content)
+        if ts in contexts:
+            parent_date = datetime.fromtimestamp(timestamp(ts), DAILY_IST)
+            content = (
+                f"[Older thread parent - {parent_date:%d %b %Y %H:%M} IST; "
+                f"context only]\n{content}"
+            )
+        parts.append(content)
+
+    if not parts:
+        result = f"[No Slack message text found for {start:%d %b %Y} (IST).]"
+    else:
+        result = "\n\n---\n\n".join(parts)
+
+    warning = (
+        "[Daily conversation may be incomplete due to Slack access or "
+        "retrieval limits. Review before submitting.]\n\n"
+        if incomplete else ""
+    )
+    result = warning + result
+    suffix = "\n\n[Conversation truncated; review before submitting.]"
+    if len(result) > MAX_DESCRIPTION_LENGTH:
+        result = result[:MAX_DESCRIPTION_LENGTH - len(suffix)] + suffix
+    return result
 
 
 # ------------------------------------------
@@ -310,7 +496,7 @@ def build_ticket_modal(description=""):
                 "label": {"type": "plain_text", "text": "Conversation Description"},
                 "hint": {
                     "type": "plain_text",
-                    "text": "Auto-filled from Slack. Editable before submission."
+                    "text": "Today (IST) and active thread context. Editable before submission."
                 },
                 "element": description_element
             },
@@ -332,35 +518,12 @@ def build_ticket_modal(description=""):
                     }
                 }
             },
-            {
-                "type": "input",
-                "block_id": "priority_block",
-                "label": {"type": "plain_text", "text": "Ticket Priority"},
-                "element": {
-                    "type": "static_select",
-                    "action_id": "priority",
-                    "placeholder": {
-                        "type": "plain_text",
-                        "text": "Select ticket priority"
-                    },
-                    "initial_option": {
-                        "text": {"type": "plain_text", "text": "P3"},
-                        "value": "P3"
-                    },
-                    "options": [
-                        {
-                            "text": {"type": "plain_text", "text": priority},
-                            "value": priority
-                        }
-                        for priority in ["P1", "P2", "P3", "P4"]
-                    ]
-                }
-            },
+            
             {
                 "type": "context",
                 "elements": [{
                     "type": "mrkdwn",
-                    "text": ":office: *Department:* Ayon (configured in Zoho Desk)"
+                    "text": ":office: *Department:* Support (configured in Zoho Desk)"
                 }]
             },
             {"type": "divider"},
@@ -423,6 +586,37 @@ def create_ticket(ack, body, client):
     selected = body.get("message") or {}
     channel = body.get("channel") or {}
 
+    channel_id = channel.get("id")
+
+    # Restrict ticket creation to external channels
+    if not is_external_channel(channel_id):
+
+        logger.warning(
+            "TICKET_CREATION_BLOCKED channel=%s",
+            channel_id
+        )
+
+        try:
+            client.views_open(
+                trigger_id=body["trigger_id"],
+                view=build_status_modal(
+                    title="Access Restricted",
+                    message=(
+                        ":no_entry: *Ticket Creation Restricted*\n\n"
+                        "Zoho Desk tickets can only be created "
+                        "from external Slack Connect channels.\n\n"
+                        "Internal channels and direct messages "
+                        "are not supported."
+                    )
+                )
+            )
+
+        except SlackApiError:
+            logger.exception("Unable to display restriction modal")
+
+        return
+
+
     logger.warning(
         "DM_SHORTCUT_DEBUG channel_id=%s channel_name=%s "
         "message_present=%s message_ts=%s thread_ts=%s "
@@ -434,7 +628,7 @@ def create_ticket(ack, body, client):
         selected.get("thread_ts"),
         len(selected.get("text") or ""),
         body.get("user", {}).get("id"),
-    
+
     )
 
     try:
@@ -473,6 +667,10 @@ def create_ticket(ack, body, client):
         ticket_view = build_ticket_modal(
             description=description
         )
+
+        ticket_view["private_metadata"] = json.dumps({
+            "channel_id": channel_id
+        })
 
         # Replace loading modal with ticket form
         response = client.views_update(
@@ -557,10 +755,8 @@ def handle_ticket_submission(
         ["email"]["value"]
     )
 
-    priority = (
-        values["priority_block"]
-        ["priority"]["selected_option"]["value"]
-    )
+    priority = "P3"
+    
 
     # Keep modal open with processing status
     ack(
@@ -578,15 +774,79 @@ def handle_ticket_submission(
         "Processing ticket request from Slack."
     )
 
+
+    # Revalidate original Slack channel before ticket creation
+    try:
+        metadata = json.loads(
+            view.get("private_metadata") or "{}"
+        )
+        channel_id = metadata.get("channel_id")
+
+    except (ValueError, TypeError):
+        channel_id = None
+
+    if not is_external_channel(channel_id):
+
+        logger.warning(
+            "TICKET_SUBMISSION_BLOCKED channel=%s",
+            channel_id
+        )
+
+        try:
+            client.views_update(
+                view_id=view["id"],
+                view=build_status_modal(
+                    title="Access Restricted",
+                    message=(
+                        ":no_entry: *Ticket creation blocked.*\n\n"
+                        "Tickets can only be created from "
+                        "external Slack Connect channels."
+                    )
+                )
+            )
+
+        except SlackApiError:
+            logger.exception(
+                "Failed to show submission restriction"
+            )
+
+        return
+
+
     try:
 
-        # Send request to the Zoho Desk region configured in environment
-        result = create_zoho_ticket(
-            subject=subject,
-            description=description,
-            email=email,
-            priority=priority
+
+        # FINAL SECURITY CHECK BEFORE ZOHO API CALL
+        logger.warning(
+            "FINAL_CHANNEL_CHECK channel_id=%s",
+            channel_id
         )
+
+        if not is_external_channel(channel_id):
+            logger.error(
+                "SECURITY_BLOCK: Internal channel attempted "
+                "ticket creation. channel_id=%s",
+                channel_id
+            )
+
+            message = (
+                ":no_entry: *Ticket Creation Blocked*\n\n"
+                "Zoho Desk tickets can only be created "
+                "from external Slack Connect channels."
+            )
+
+        else:
+            logger.info(
+                "EXTERNAL_CHANNEL_VERIFIED channel_id=%s",
+                channel_id
+            )
+
+            result = create_zoho_ticket(
+                subject=subject,
+                description=description,
+                email=email,
+                priority=priority
+            )
 
         if result:
 
