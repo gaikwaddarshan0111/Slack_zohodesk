@@ -163,6 +163,90 @@ bolt_app.shortcut("create_zoho_ticket")(
 )
 
 
+
+# ------------------------------------------
+# 6A. Slack Slash Command
+# ------------------------------------------
+
+def handle_slash_command(ack, body, client, logger):
+    ack()
+
+    channel_id = body.get("channel_id")
+
+    logger.info(
+        "SLASH_COMMAND_STARTED channel=%s",
+        channel_id
+    )
+
+    try:
+        # Open immediately to avoid trigger_id expiration
+        result = client.views_open(
+            trigger_id=body["trigger_id"],
+            view=build_status_modal(
+                title="Loading Conversation",
+                message=":hourglass_flowing_sand: Retrieving Slack conversation..."
+            )
+        )
+
+        view_id = result["view"]["id"]
+
+        # Preserve existing external channel restriction
+        if not channel_id or not is_external_channel(channel_id):
+            client.views_update(
+                view_id=view_id,
+                view=build_status_modal(
+                    title="Access Restricted",
+                    message=(
+                        ":no_entry: *Ticket Creation Restricted*\n\n"
+                        "Zoho Desk tickets can only be created "
+                        "from external Slack Connect channels."
+                    )
+                )
+            )
+            return
+
+        # Normalize slash command payload
+        conversation_body = {
+            "channel": {"id": channel_id},
+            "message": {}
+        }
+
+        # Reuse existing conversation retrieval logic
+        description = get_slack_thread_description(
+            conversation_body
+        )
+
+        if not description:
+            description = "No Slack conversation available."
+
+        # Reuse existing ticket modal
+        ticket_view = build_ticket_modal(
+            description=description
+        )
+
+        ticket_view["private_metadata"] = json.dumps({
+            "channel_id": channel_id
+        })
+
+        client.views_update(
+            view_id=view_id,
+            view=ticket_view
+        )
+
+        logger.info(
+            "SLASH_COMMAND_MODAL_SUCCESS channel=%s",
+            channel_id
+        )
+
+    except Exception:
+        logger.exception("SLASH_COMMAND_HANDLER_FAILED")
+
+
+bolt_app.command("/createticket")(
+    handle_slash_command
+)
+
+
 # ------------------------------------------
 # 7. Ticket Submission
 # ------------------------------------------
